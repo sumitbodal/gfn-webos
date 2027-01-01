@@ -16,6 +16,7 @@ const MAX_HTTP_HEADERS: usize = 8192;
 const MAX_FRAME_SIZE: usize = 2048;
 const POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const GAMEPAD_STATE_TIMEOUT: Duration = Duration::from_millis(400);
+const STATE_ACK_INTERVAL: Duration = Duration::from_millis(250);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Server {
@@ -200,6 +201,9 @@ fn websocket(
 
     let connected_at = Instant::now();
     let mut last_state_update = None;
+    let mut last_state_ack = Instant::now();
+    let mut last_state = PhoneGamepadState::default();
+    let mut parse_error = None;
     let mut authenticated = false;
     loop {
         if quit.load(Ordering::Acquire) {
@@ -212,6 +216,10 @@ fn websocket(
             }
         } else if now.duration_since(connected_at) >= PAIRING_TIMEOUT {
             break;
+        }
+        if authenticated && now.duration_since(last_state_ack) >= STATE_ACK_INTERVAL {
+            write_frame(reader.get_mut(), 0x1, &state_ack(last_state, parse_error))?;
+            last_state_ack = now;
         }
         let frame = match read_frame(reader) {
             Ok(Some(frame)) => frame,
@@ -257,13 +265,13 @@ fn websocket(
             }
             0x1 if authenticated => match parse_state(&frame.payload) {
                 Ok(state) => {
+                    last_state = state;
+                    parse_error = None;
                     if gamepad.update(state) {
                         last_state_update = Some(Instant::now());
                     }
                 }
-                Err(error) => {
-                    write_frame(reader.get_mut(), 0x1, format!(r#"{{"error":"{}"}}"#, error).as_bytes())?
-                }
+                Err(error) => parse_error = Some(error),
             },
             _ => {
                 write_frame(reader.get_mut(), 0x8, &[])?;
@@ -275,6 +283,17 @@ fn websocket(
         gamepad.disconnect();
     }
     Ok(())
+}
+
+fn state_ack(state: PhoneGamepadState, error: Option<&'static str>) -> String {
+    let values = format!(
+        r#""buttons":"0x{:04X}","lx":{},"ly":{},"rx":{},"ry":{}"#,
+        state.buttons, state.lx, state.ly, state.rx, state.ry
+    );
+    match error {
+        Some(error) => format!(r#"{{"ack":true,{values},"error":"{error}"}}"#),
+        None => format!(r#"{{"ack":true,{values}}}"#),
+    }
 }
 
 struct Frame {
@@ -546,6 +565,19 @@ mod tests {
         assert!(!state_timed_out(now - Duration::from_millis(399), now));
         assert!(state_timed_out(now - GAMEPAD_STATE_TIMEOUT, now));
     }
+
+    #[test]
+    fn state_ack_reports_last_decoded_values_and_parse_errors() {
+        let state = PhoneGamepadState { buttons: 0x1001, lx: -123, ly: 456, rx: 7, ry: -8, ..Default::default() };
+        assert_eq!(
+            state_ack(state, None),
+            r#"{"ack":true,"buttons":"0x1001","lx":-123,"ly":456,"rx":7,"ry":-8}"#
+        );
+        assert_eq!(
+            state_ack(PhoneGamepadState::default(), Some("invalid JSON")),
+            r#"{"ack":true,"buttons":"0x0000","lx":0,"ly":0,"rx":0,"ry":0,"error":"invalid JSON"}"#
+        );
+    }
 }
 
 const PAGE: &str = r##"<!doctype html>
@@ -559,6 +591,7 @@ body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 14px en
 header{height:42px;display:flex;align-items:center;justify-content:space-between;color:var(--dim);font-size:13px}
 #status{display:flex;align-items:center;gap:7px}#lamp{width:9px;height:9px;border-radius:50%;background:#c78d29}#lamp.on{background:var(--hi)}
 #pair{display:flex;gap:6px;align-items:center}input{width:110px;padding:7px;border:1px solid var(--edge);border-radius:8px;background:#1a1e25;color:var(--txt);font-size:16px;letter-spacing:2px;user-select:text;-webkit-user-select:text;touch-action:auto}
+#debug{height:14px;flex:none;text-align:center;color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 button{font:inherit;color:var(--txt);border:1px solid var(--edge);background:var(--pad);border-radius:14px;touch-action:none}
 #connect{padding:7px 10px;font-size:13px}
 main{flex:1;min-height:0;display:grid;grid-template-columns:1fr minmax(100px,18vw) 1fr;align-items:center;gap:2vw}
@@ -580,6 +613,7 @@ main{flex:1;min-height:0;display:grid;grid-template-columns:1fr minmax(100px,18v
 <body><div class="rotate">Rotate your phone to landscape</div>
 <header><div id="status"><i id="lamp"></i><span id="label">Not connected</span></div>
 <div id="pair"><input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="PIN"><button id="connect">Connect</button></div></header>
+<div id="debug">TV state: waiting for connection</div>
 <main>
 <section class="side"><div class="column"><div class="row"><button class="small" data-trigger="lt">LT</button><button class="small" data-bit="256">LB</button></div>
 <div class="stick" data-stick="left"><div class="nub"></div></div><div class="sticklabel">LEFT STICK</div><button class="small" data-bit="64">L3</button></div>
@@ -597,6 +631,7 @@ main{flex:1;min-height:0;display:grid;grid-template-columns:1fr minmax(100px,18v
     const pin = $('pin');
     const label = $('label');
     const lamp = $('lamp');
+    const debug = $('debug');
     let socket = null;
     let retry = null;
     let paired = false;
@@ -673,6 +708,10 @@ main{flex:1;min-height:0;display:grid;grid-template-columns:1fr minmax(100px,18v
             } else if (message.paired === false) {
                 status(message.error || 'PIN rejected');
                 socket.close();
+            } else if (message.ack === true) {
+                debug.textContent = message.error
+                    ? `TV parse error: ${message.error}`
+                    : `TV parsed ${message.buttons}  LX ${message.lx}  LY ${message.ly}  RX ${message.rx}  RY ${message.ry}`;
             }
         };
         socket.onerror = () => status('Connection error');
