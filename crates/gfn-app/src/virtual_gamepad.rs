@@ -218,7 +218,7 @@ fn websocket(
             break;
         }
         if authenticated && now.duration_since(last_state_ack) >= STATE_ACK_INTERVAL {
-            write_frame(reader.get_mut(), 0x1, &state_ack(last_state, parse_error))?;
+            write_frame(reader.get_mut(), 0x1, state_ack(last_state, parse_error).as_bytes())?;
             last_state_ack = now;
         }
         let frame = match read_frame(reader) {
