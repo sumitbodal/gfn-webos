@@ -22,9 +22,9 @@ pub struct VirtualGamepadState {
 
 #[derive(Clone)]
 pub struct VirtualGamepad {
-    gamepads: Arc<Mutex<Gamepads>>,
-    queue: Arc<CapturedInputQueue>,
-    enabled: Arc<Mutex<bool>>,
+    pub(super) gamepads: Arc<Mutex<Gamepads>>,
+    pub(super) queue: Arc<CapturedInputQueue>,
+    pub(super) enabled: Arc<Mutex<bool>>,
 }
 
 impl VirtualGamepad {
